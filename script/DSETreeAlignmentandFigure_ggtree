@@ -1,0 +1,253 @@
+# Run once if you need these packages:
+# install.packages(c("readxl", "dplyr", "tidyr", "ggplot2",
+#                    "phangorn", "vegan", "BiocManager"))
+# BiocManager::install(c("Biostrings", "DECIPHER", "ggtree"))
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+fasta_dir  <- "RenamedDSEFASTA"
+excel_file <- "2026DSESpecies.csv"
+hosts <- c("Tamarisk", "Cottonwood")
+
+# Match names whether the filenames use spaces or underscores.
+clean_id <- function(x) {
+  trimws(gsub("[[:space:]_]+", " ", x))
+}
+
+abundance <- read.csv(
+  "2026DSESpecies.csv",
+  check.names = FALSE,
+  colClasses = "character"
+) |>
+  select(all_of(c("Species ID", hosts))) |>
+  rename(species_id = `Species ID`) |>
+  mutate(
+    species_id = clean_id(species_id),
+    across(all_of(hosts), as.numeric)
+  )
+
+stopifnot(
+  nrow(abundance) > 0,
+  !anyNA(abundance$species_id),
+  all(nzchar(abundance$species_id)),
+  !anyDuplicated(abundance$species_id)
+)
+
+counts <- as.matrix(abundance[hosts])
+stopifnot(
+  all(is.finite(counts)),
+  all(counts >= 0),
+  all(counts == floor(counts))
+)
+# Use explicit 0s in Excel when a species was absent from a host.
+# Blank or nonnumeric counts need to be checked before continuing.
+
+fasta_files <- list.files(
+  fasta_dir,
+  pattern = "\\.(fasta|fa|fas|fna|txt)$",
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+
+fasta_ids <- clean_id(sub(
+  "\\.(fasta|fa|fas|fna)(\\.txt)?$|\\.txt$",
+  "",
+  basename(fasta_files),
+  ignore.case = TRUE
+))
+
+records_per_file <- vapply(
+  fasta_files,
+  function(path) length(Biostrings::readDNAStringSet(path)),
+  integer(1)
+)
+
+if (any(records_per_file != 1L)) {
+  stop("Expected one sequence per file. Check: ",
+       paste(basename(fasta_files[records_per_file != 1L]), collapse = ", "))
+}
+
+excel_only <- setdiff(abundance$species_id, fasta_ids)
+fasta_only <- setdiff(fasta_ids, abundance$species_id)
+
+if (length(excel_only) || length(fasta_only)) {
+  print(list(excel_only = excel_only, fasta_only = fasta_only))
+  stop("Check the species IDs listed above before building the tree.")
+}
+
+its <- Biostrings::readDNAStringSet(fasta_files)
+names(its) <- fasta_ids
+
+data.frame(
+  species_id = names(its),
+  sequence_length_bp = Biostrings::width(its)
+)
+
+stopifnot(
+  length(its) >= 4L,
+  !anyDuplicated(names(its)),
+  all(names(its) %in% abundance$species_id)
+)
+
+its_oriented <- DECIPHER::OrientNucleotides(its)
+its_aligned  <- DECIPHER::AlignSeqs(its_oriented)
+
+Biostrings::writeXStringSet(its_aligned, "ITS_aligned.fasta")
+
+alignment_matrix <- as.matrix(its_aligned)
+rownames(alignment_matrix) <- names(its_aligned)
+
+its_phy <- phangorn::phyDat(alignment_matrix, type = "DNA")
+
+set.seed(42)
+models <- phangorn::modelTest(its_phy)
+fit <- phangorn::pml_bb(models, rearrangements = "NNI")
+
+bootstrap_trees <- phangorn::bootstrap.pml(
+  fit,
+  bs = 100,
+  optNni = TRUE,
+  control = phangorn::pml.control(trace = 0)
+)
+
+tree <- phangorn::plotBS(
+  fit$tree, bootstrap_trees,
+  type = "none", digits = 0
+)
+
+ape::write.tree(tree, file = "ITS_tree.nwk")
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggtree)
+
+host_bars <- abundance |>
+  filter(species_id %in% tree$tip.label) |>
+  select(species_id, Tamarisk, Cottonwood) |>
+  pivot_longer(
+    c(Tamarisk, Cottonwood),
+    names_to = "host",
+    values_to = "count"
+  )
+
+# Optional: add an id_confidence column to abundance.
+# Use display-ready text, such as "99.2%".
+id_confidence <- NULL
+if ("id_confidence" %in% names(abundance)) {
+  id_confidence <- setNames(
+    trimws(as.character(abundance$id_confidence)),
+    as.character(abundance$species_id)
+  )
+}
+
+inoculum_taxa <- c(
+  "Diaporthe sp. 2",
+  "Phialophora sp. 1",
+  "Pleosporales sp. 1"
+)
+
+# Match the names even if tree labels use underscores or extra spaces.
+taxon_key <- function(x) tolower(gsub("[^[:alnum:]]", "", x))
+
+format_tip <- function(species_id) {
+  display_name <- gsub("_", " ", species_id, fixed = TRUE)
+  confidence <- unname(id_confidence[species_id])
+  
+  name_label <- if (taxon_key(species_id) %in% taxon_key(inoculum_taxa)) {
+    bquote(bolditalic(.(display_name)))
+  } else {
+    bquote(italic(.(display_name)))
+  }
+  
+  if (!length(confidence) || is.na(confidence) || !nzchar(confidence)) {
+    return(deparse1(name_label))
+  }
+  
+  suffix <- paste0("(", confidence, ")")
+  deparse1(bquote(.(name_label) ~ scriptstyle(.(suffix))))
+}
+
+p <- ggtree(tree)
+tree_width <- max(p$data$x, na.rm = TRUE)
+
+p$data$tip_display <- NA_character_
+tip_rows <- which(p$data$isTip)
+p$data$tip_display[tip_rows] <- vapply(
+  as.character(p$data$label[tip_rows]),
+  format_tip,
+  character(1)
+)
+
+tree_plot <- p +
+  geom_tiplab(
+    aes(label = tip_display),
+    parse = TRUE,
+    size = 3,
+    offset = 0.02 * tree_width
+  ) +
+  geom_text2(
+    aes(subset = !isTip & !is.na(label), label = label),
+    size = 2.5,
+    vjust = -0.6
+  ) +
+  geom_treescale(width = 0.3, fontsize = 3) +
+  geom_facet(
+    panel = "Abundance (count)",
+    data = host_bars,
+    geom = geom_col,
+    mapping = aes(x = count, fill = host),
+    orientation = "y",
+    width = 0.7
+  ) +
+  xlim_tree(1.65 * tree_width) +
+  scale_x_continuous(
+    breaks = scales::breaks_width(1),
+    minor_breaks = NULL) +
+  scale_fill_manual(
+    values = c(Tamarisk = "#CC6677", Cottonwood = "#4477AA"),
+    breaks = c("Cottonwood", "Tamarisk"),
+    labels = expression(italic("Populus fremontii"), italic("Tamarix sp."))
+  ) +
+  theme_tree2() +
+  labs(x = NULL, fill = "Host") +
+  theme(legend.position = "bottom")
+
+# Hide the bottom axis in the left-hand tree panel only.
+tree_figure <- ggplotGrob(tree_plot)
+layout <- tree_figure$layout
+
+panel_cols <- layout$l[grepl("^panel($|-)", layout$name)]
+tree_axis <- which(
+  grepl("^axis-b($|-)", layout$name) &
+    layout$l == min(panel_cols)
+)
+
+for (i in tree_axis) {
+  tree_figure$grobs[[i]] <- grid::nullGrob()
+}
+
+grid::grid.newpage()
+grid::grid.draw(tree_figure)
+
+figure_height <- max(5, 0.24 * ape::Ntip(tree) + 1.5)
+
+ggsave(
+  "ITS_tree_host_counts1.pdf",
+  plot = tree_figure,
+  width = 11,
+  height = figure_height,
+  units = "in"
+)
+
+ggsave(
+  "ITS_tree_host_counts1.png",
+  plot = tree_figure,
+  width = 11,
+  height = figure_height,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
