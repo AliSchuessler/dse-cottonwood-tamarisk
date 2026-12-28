@@ -1,0 +1,272 @@
+# Run from the directory containing both workbooks.
+# install.packages(c("readxl", "dplyr", "tidyr", "ggplot2"))
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+workbooks <- c(Cottonwood = "CottonwodRootLeafMetrics.xlsx",
+               Tamarisk = "TamRootLeafMetrics2.xlsx")
+sheet <- 1
+control_label <- "Control"
+output_dir <- "TreeRootLeaf_Log_Response_By_Inoculum_With_Stats"
+# Set to FALSE for a separate horizontal scale for each tree species.
+shared_x_axis <- TRUE
+
+traits <- tibble::tribble(
+  ~Trait, ~Label, ~Group, ~RootScan,
+  "LeafDryMass.g.", "Leaf dry mass", "Leaf and plant size", FALSE,
+  "LeafSurfaceArea.cm2.", "Leaf surface area", "Leaf and plant size", FALSE,
+  "TotalDryMass.g.", "Total dry mass", "Leaf and plant size", FALSE,
+  "RootDryMass.g.", "Root dry mass", "Root size", FALSE,
+  "Length.cm.", "Root length", "Root size", TRUE,
+  "SurfArea.cm2.", "Root surface area", "Root size", TRUE,
+  "RootVolume.cm3.", "Root volume", "Root size", TRUE,
+  "AvgDiam.mm.", "Average root diameter", "Root size", TRUE,
+  "LenPerVol.cm.m3.", "Root length per volume", "Root structure", TRUE,
+  "SpecificRootLength.cm.g.", "Specific root length", "Root structure", TRUE,
+  "RootTissueDensity.g.cm3.", "Root tissue density", "Root structure", TRUE,
+  "RoottoLeafSurfaceArea", "Root-to-leaf surface area ratio", "Allocation", FALSE
+)
+palette <- c("Leaf and plant size" = "#CC6677", "Root size" = "#DDCC77",
+             "Root structure" = "#44AA99", "Allocation" = "#88CCEE")
+
+header_key <- function(x) tolower(gsub("[^[:alnum:]]", "", x))
+aliases <- list("LeafSurfaceArea.cm2." = "leafsurfacearea",
+                "RoottoLeafSurfaceArea" = "roottoleafsurfarea")
+
+read_responses <- function(path, species) {
+  if (!file.exists(path)) stop("Workbook not found: ", path)
+  df <- readxl::read_xlsx(path, sheet = sheet, col_types = "text",
+                          .name_repair = "minimal")
+  keys <- header_key(names(df))
+  for (column in c("ID", "Treatment", "Tissue", traits$Trait)) {
+    match_cols <- which(keys %in% c(header_key(column), aliases[[column]]))
+    if (length(match_cols) > 1L) stop(path, ": ambiguous heading for ", column)
+    if (length(match_cols) == 1L) names(df)[match_cols] <- column
+  }
+  if (!all(c("ID", "Treatment") %in% names(df))) stop(path, ": need ID and Treatment columns.")
+  if (!"Tissue" %in% names(df)) df$Tissue <- rep(NA_character_, nrow(df))
+  df <- df |>
+    mutate(ID = na_if(trimws(ID), ""), Treatment = na_if(trimws(Treatment), ""),
+           Tissue = tolower(trimws(Tissue))) |>
+    filter(!is.na(Treatment))
+  if (anyNA(df$ID)) stop(path, ": some rows with treatments have missing plant IDs.")
+  if (any((df |> distinct(ID, Treatment) |> count(ID))$n > 1L)) {
+    stop(path, ": a plant ID occurs in more than one treatment.")
+  }
+  present <- intersect(traits$Trait, names(df))
+  if (!length(present)) stop(path, ": no recognized traits.")
+  absent <- setdiff(traits$Trait, present)
+  if (length(absent)) message(species, ": missing columns: ", paste(absent, collapse = ", "))
+  root_rows_available <- any(df$Tissue %in% c("root", "roots"))
+  observations <- df |>
+    select(ID, Treatment, Tissue, all_of(present)) |>
+    pivot_longer(all_of(present), names_to = "Trait", values_to = "Raw") |>
+    left_join(traits, by = "Trait") |>
+    filter(!RootScan | !root_rows_available | Tissue %in% c("root", "roots")) |>
+    mutate(Value = suppressWarnings(as.numeric(Raw)),
+           Value = if_else(is.finite(Value) & Value >= 0, Value, NA_real_)) |>
+    select(ID, Treatment, Trait, Value)
+  # Reduce repeated rows to one value per plant and trait before calculating baselines.
+  measurements <- observations |>
+    filter(!is.na(Value)) |>
+    group_by(ID, Treatment, Trait) |>
+    summarise(
+      Measurement_N = n(),
+      Measurement_Values = paste(format(Value, digits = 16, trim = TRUE), collapse = ", "),
+      Value = mean(Value),
+      .groups = "drop"
+    )
+  repeated <- measurements |>
+    filter(Measurement_N > 1L) |>
+    mutate(Species = species, .before = 1)
+
+  control_key <- tolower(trimws(control_label))
+  if (!any(tolower(df$Treatment) == control_key)) {
+    stop(path, ": control_label did not match. Treatments: ",
+         paste(sort(unique(df$Treatment)), collapse = ", "))
+  }
+
+  controls <- measurements |> filter(tolower(Treatment) == control_key)
+  baseline <- controls |>
+    group_by(Trait) |>
+    summarise(Control_N = n(), Control_Mean = mean(Value), .groups = "drop")
+  responses <- observations |>
+    distinct(ID, Treatment, Trait) |>
+    left_join(measurements, by = c("ID", "Treatment", "Trait")) |>
+    filter(tolower(Treatment) != control_key) |>
+    left_join(baseline, by = "Trait") |>
+    mutate(
+      Species = species,
+      Status = case_when(
+        is.na(Value) ~ "Missing or invalid measurement",
+        Value == 0 ~ "Zero treatment value",
+        is.na(Control_Mean) | Control_Mean <= 0 ~ "No positive control mean",
+        TRUE ~ "Plotted"
+      ),
+      Log_Response = log(if_else(Status == "Plotted", Value, NA_real_)) -
+        log(if_else(Status == "Plotted", Control_Mean, NA_real_))
+    ) |>
+    select(Species, ID, Treatment, Trait, Value, Measurement_N, Control_N,
+           Control_Mean, Log_Response, Status)
+  list(responses = responses, repeated = repeated,
+       controls = mutate(controls, Species = species))
+}
+
+species_results <- lapply(names(workbooks), function(species) {
+  read_responses(workbooks[[species]], species)
+})
+audit <- bind_rows(lapply(species_results, "[[", "responses"))
+repeated <- bind_rows(lapply(species_results, "[[", "repeated"))
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+write.csv(audit, file.path(output_dir, "Log_Response_Values_and_Audit.csv"),
+          row.names = FALSE, na = "")
+
+write.csv(repeated, file.path(output_dir, "Repeated_Plant_Measurements.csv"),
+          row.names = FALSE, na = "")
+
+controls <- bind_rows(lapply(species_results, "[[", "controls"))
+
+compare_to_control <- function(rows, key) {
+  treated <- rows$Value[is.finite(rows$Value)]
+  control <- controls$Value[
+    controls$Species == key$Species & controls$Trait == key$Trait
+  ]
+  treated_mean <- if (length(treated)) mean(treated) else NA_real_
+  control_mean <- if (length(control)) mean(control) else NA_real_
+  ratio <- if (isTRUE(treated_mean > 0 && control_mean > 0)) {
+    log(treated_mean) - log(control_mean)
+  } else {
+    NA_real_
+  }
+
+  result <- tibble(
+    Inoculum_N = length(treated),
+    Control_N = length(control),
+    Plotted_N = sum(rows$Status == "Plotted"),
+    Inoculum_Mean = treated_mean,
+    Control_Mean = control_mean,
+    Mean_Difference = treated_mean - control_mean,
+    Log_Ratio_of_Means = ratio,
+    Percent_Change = 100 * expm1(ratio),
+    Welch_t = NA_real_,
+    Welch_df = NA_real_,
+    Mean_Difference_CI95_Lower = NA_real_,
+    Mean_Difference_CI95_Upper = NA_real_,
+    P_Value = NA_real_,
+    Test_Status = "Fewer than two plants in at least one group"
+  )
+  if (min(length(treated), length(control)) < 2L) return(result)
+
+  test <- tryCatch(stats::t.test(treated, control, var.equal = FALSE), error = identity)
+  if (inherits(test, "error")) {
+    result$Test_Status <- conditionMessage(test)
+    return(result)
+  }
+  if (!is.finite(test$p.value)) {
+    result$Test_Status <- "Welch test returned no finite p-value"
+    return(result)
+  }
+  result$Welch_t <- unname(test$statistic)
+  result$Welch_df <- unname(test$parameter)
+  result$Mean_Difference_CI95_Lower <- test$conf.int[1]
+  result$Mean_Difference_CI95_Upper <- test$conf.int[2]
+  result$P_Value <- test$p.value
+  result$Test_Status <- "Tested"
+  result
+}
+
+comparison_stats <- audit |>
+  group_by(Species, Treatment, Trait) |>
+  group_modify(compare_to_control) |>
+  ungroup() |>
+  group_by(Species) |>
+  mutate(P_BH = stats::p.adjust(P_Value, method = "BH", n = sum(is.finite(P_Value)))) |>
+  ungroup() |>
+  left_join(select(traits, Trait, Trait_Label = Label), by = "Trait")
+
+write.csv(comparison_stats, file.path(output_dir, "Inoculum_vs_Control_Statistics.csv"),
+          row.names = FALSE, na = "")
+
+plot_data <- audit |>
+  filter(Status == "Plotted") |>
+  left_join(traits, by = "Trait") |>
+  mutate(Trait = factor(Trait, levels = rev(traits$Trait)))
+if (!all(names(workbooks) %in% plot_data$Species)) {
+  stop("At least one species has no plottable responses. Check the exported audit.")
+}
+axis_limits <- if (shared_x_axis) range(c(0, plot_data$Log_Response)) else NULL
+
+# Keep inoculum panels in the same order for the two tree species.
+inoculum_order <- sort(unique(plot_data$Treatment))
+plot_data$Treatment <- factor(plot_data$Treatment, levels = inoculum_order)
+
+plot_species <- function(species, title) {
+  df <- filter(plot_data, Species == species)
+  response_range <- if (shared_x_axis) axis_limits else range(c(0, df$Log_Response))
+  span <- diff(response_range)
+  if (span == 0) span <- 1
+  label_x <- response_range[2] + 0.28 * span
+  plot_limits <- c(response_range[1], label_x + 0.035 * span)
+  ticks <- sort(unique(c(0, pretty(response_range, n = 5))))
+  ticks <- ticks[ticks >= response_range[1] & ticks <= response_range[2]]
+
+  labels <- comparison_stats |>
+    filter(Species == species, Plotted_N > 0L) |>
+    mutate(
+      Treatment = factor(Treatment, levels = inoculum_order),
+      Trait = factor(Trait, levels = levels(plot_data$Trait)),
+      Label_X = label_x,
+      P_Fontface = if_else(!is.na(P_BH) & P_BH < 0.05, "bold", "plain"),
+      P_Label = case_when(
+        is.na(P_BH) ~ "Not tested",
+        P_BH < 0.001 ~ "p < 0.001",
+        TRUE ~ sprintf("p = %.3f", P_BH)
+      )
+    )
+
+  ggplot(df, aes(Log_Response, Trait)) +
+    geom_vline(xintercept = 0, linewidth = 0.55, colour = "black") +
+    geom_boxplot(aes(fill = Group), orientation = "y", width = 0.7,
+                 outlier.shape = NA, linewidth = 0.55, colour = "grey20") +
+    geom_point(position = position_jitter(width = 0, height = 0.21, seed = 16),
+               size = 1.65, alpha = 0.8, colour = "black") +
+    geom_text(data = labels, aes(Label_X, Trait, label = P_Label, fontface = P_Fontface),
+              inherit.aes = FALSE, hjust = 1, size = 3) +
+    scale_fill_manual(values = palette, guide = "none") +
+    scale_y_discrete(labels = setNames(traits$Label, traits$Trait), drop = FALSE) +
+    scale_x_continuous(breaks = ticks,
+                       expand = expansion(mult = 0.06)) +
+    coord_cartesian(xlim = plot_limits) +
+    facet_wrap(vars(Treatment), ncol = 3) +
+    labs(title = title, x = "Log response ratio", y = NULL,
+         caption = "Labels show BH-adjusted Welch p-values for inoculum vs. control on the original trait scale.") +
+    theme_classic(base_size = 13) +
+    theme(axis.text = element_text(colour = "grey15"),
+          plot.title = element_text(size = 16),
+          strip.background = element_blank(),
+          strip.text = element_text(face = "bold"),
+          panel.spacing = grid::unit(1, "lines"))
+}
+
+cottonwood_plot <- plot_species("Cottonwood", expression(italic("Populus fremontii")))
+tamarisk_plot <- plot_species("Tamarisk", expression(italic("Tamarix") ~ "sp."))
+plots <- list(Populus_fremontii_Log_Response_By_Inoculum = cottonwood_plot,
+              Tamarix_Log_Response_By_Inoculum = tamarisk_plot)
+
+for (name in names(plots)) {
+  path <- file.path(output_dir, name)
+  plot <- plots[[name]]
+  panels <- dplyr::n_distinct(plot$data$Treatment)
+  width <- 3 + 4.2 * min(panels, 3)
+  height <- 7 * ceiling(panels / 3)
+  ggsave(paste0(path, ".png"), plot, width = width, height = height,
+         units = "in", dpi = 600, bg = "white")
+  ggsave(paste0(path, ".pdf"), plot, width = width, height = height,
+         units = "in", bg = "white")
+}
+print(count(audit, Species, Status))
+if (interactive()) {
+  print(cottonwood_plot)
+  print(tamarisk_plot)
+}
