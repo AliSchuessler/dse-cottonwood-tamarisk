@@ -1,0 +1,390 @@
+# Run from the folder containing both Excel workbooks.
+# Edit the workbook filenames below if your local copies have different names.
+# install.packages(c("readxl", "ggplot2", "dplyr", "ggrepel", "patchwork"))
+
+library(ggplot2)
+library(dplyr)
+
+species_files <- c(
+  "Populus fremontii" = "CottonwodRootLeafMetrics.xlsx",
+  "Tamarix sp." = "TamRootLeafMetrics2.xlsx"
+)
+sheet <- 1
+output_dir <- "TreeRootLeaf_PCA_With_Control_Centroids"
+control_label <- "Control"
+tissue_keep <- NULL
+inoculum_column <- "Treatment"  # Use "Inoculum" if that is the workbook heading.
+
+# NULL uses all recognized traits shared by both workbooks.
+# For a focused run, set to trait keys such as c("AvgDiam.mm.", "SpecificRootLength.cm.g.", "RootTissueDensity.g.cm3.").
+traits_keep <- c("SurfArea.cm2.", "AvgDiam.mm.", "LeafDryMass.g.", "RootDryMass.g.",
+                 "LeafSurfaceArea.cm2.", "Length.cm.")
+# Set an explicit order here if desired. Include all observed treatments.
+treatment_order <- NULL
+
+trait_labels <- c(
+  "Length.cm."                = "Root Length (cm)",
+  "ProjArea.cm2."             = "Projected area (cm\u00B2)",
+  "SurfArea.cm2."             = "Root surface area (cm\u00B2)",
+  "AvgDiam.mm."               = "Average diameter (mm)",
+  "LenPerVol.cm.m3."          = "Length per volume (cm/m\u00B3)",
+  "RootVolume.cm3."           = "Root volume (cm\u00B3)",
+  "LeafDryMass.g."            = "Leaf dry mass (g)",
+  "RootDryMass.g."            = "Root dry mass (g)",
+  "TotalDryMass.g."           = "Total dry mass (g)",
+  "LeafSurfaceArea.cm2."      = "Leaf surface area (cm\u00B2)",
+  "SpecificRootLength.cm.g."  = "Specific root length (cm/g)",
+  "RootTissueDensity.g.cm3."  = "Root tissue density (g/cm\u00B3)",
+  "RoottoLeafSurfaceArea"     = "Root-to-leaf surface area ratio",
+  "SpecificLeafArea.cm2.g."  = "Specific leaf area (cm\u00B2/g)",
+  "SpecificRootArea.cm2.g."  = "Specific root area (cm\u00B2/g)"
+)
+
+# Return a ratio for each plant with a usable area and positive dry mass.
+specific_area <- function(area, dry_mass) {
+  area <- suppressWarnings(as.numeric(trimws(area)))
+  dry_mass <- suppressWarnings(as.numeric(trimws(dry_mass)))
+  valid <- is.finite(area) & area >= 0 & is.finite(dry_mass) & dry_mass > 0
+  ratio <- rep(NA_real_, length(area))
+  ratio[valid] <- area[valid] / dry_mass[valid]
+  ratio[!is.finite(ratio)] <- NA_real_
+  ratio
+}
+
+# Resolve equivalent headers from the two workbook layouts.
+header_key <- function(x) tolower(gsub("[^[:alnum:]]", "", x))
+header_aliases <- list(
+  "LeafSurfaceArea.cm2." = "leafsurfacearea",
+  "RoottoLeafSurfaceArea" = "roottoleafsurfarea"
+)
+
+read_species <- function(input_file) {
+  if (!file.exists(input_file)) stop("Workbook not found: ", input_file)
+  df <- readxl::read_xlsx(input_file, sheet = sheet, col_types = "text",
+                         .name_repair = "minimal")
+  keys <- header_key(names(df))
+  expected <- unique(c("ID", inoculum_column, "Tissue", names(trait_labels)))
+  for (column in expected) {
+    matches <- which(keys %in% c(header_key(column), header_aliases[[column]]))
+    if (length(matches) > 1L) stop(input_file, ": ambiguous heading for ", column)
+    if (length(matches) == 1L) names(df)[matches] <- column
+  }
+
+  if (!inoculum_column %in% names(df)) {
+    stop(input_file, ": missing inoculum heading ", inoculum_column)
+  }
+  df$WorkbookRow <- seq_len(nrow(df)) + 1L
+
+  if (!is.null(tissue_keep)) {
+    if (!"Tissue" %in% names(df)) stop(input_file, ": missing Tissue column.")
+    df <- filter(df, trimws(Tissue) %in% tissue_keep)
+  }
+  df$Inoculum <- na_if(trimws(df[[inoculum_column]]), "")
+  if (!"ID" %in% names(df)) df$ID <- rep(NA_character_, nrow(df))
+  if (all(c("LeafSurfaceArea.cm2.", "LeafDryMass.g.") %in% names(df))) {
+    df[["SpecificLeafArea.cm2.g."]] <- specific_area(
+      df[["LeafSurfaceArea.cm2."]], df[["LeafDryMass.g."]]
+    )
+  }
+  if (all(c("SurfArea.cm2.", "RootDryMass.g.") %in% names(df))) {
+    df[["SpecificRootArea.cm2.g."]] <- specific_area(
+      df[["SurfArea.cm2."]], df[["RootDryMass.g."]]
+    )
+  }
+  common_columns <- intersect(names(trait_labels), names(df))
+  select(df, WorkbookRow, ID, Inoculum, all_of(common_columns))
+}
+
+italic_taxon <- function(label) bquote(italic(.(label)))
+
+treatment_labels <- function(labels) {
+  fungi <- c("Diaporthe sp. 2", "Phialophora sp. 1", "Pleosporales sp. 1")
+  as.expression(lapply(labels, function(label) {
+    # Match spacing and punctuation variants without changing the data labels.
+    if (header_key(label) %in% header_key(fungi)) italic_taxon(label) else label
+  }))
+}
+
+species_data <- lapply(species_files, read_species)
+observed <- sort(unique(unlist(lapply(species_data, "[[", "Inoculum"))), na.last = NA)
+if (is.null(treatment_order)) treatment_order <- observed
+if (anyDuplicated(treatment_order) || !all(observed %in% treatment_order)) {
+  stop("treatment_order must include each observed treatment once.")
+}
+# Muted blue, teal, rose, ochre, and slate from Paul Tol's muted scheme.
+muted <- c("#332288", "#44AA99", "#CC6677", "#DDCC77", "#88CCEE",
+           "#882255", "#117733", "#AA4499", "#999933")
+colors <- if (length(treatment_order) <= length(muted)) {
+  muted[seq_along(treatment_order)]
+} else {
+  grDevices::hcl.colors(length(treatment_order), "Dark 3")
+}
+colors <- setNames(colors, treatment_order)
+
+shared <- Reduce(intersect, lapply(species_data, names))
+traits <- intersect(names(trait_labels), shared)
+if (!is.null(traits_keep)) {
+  missing <- setdiff(traits_keep, traits)
+  if (length(missing)) stop("Selected traits unavailable in one or both sheets: ",
+                            paste(missing, collapse = ", "))
+  traits <- unique(traits_keep)
+}
+
+save_biplot <- function(plot, path, width, height = 6) {
+  ggsave(paste0(path, ".png"), plot, width = width, height = height,
+         units = "in", dpi = 600, bg = "white")
+  ggsave(paste0(path, ".pdf"), plot, width = width, height = height,
+         units = "in", bg = "white")
+}
+
+fit_species_pca <- function(plants, species) {
+  slug <- gsub("[^[:alnum:]]+", "_", species)
+  slug <- sub("_$", "", slug)
+  species_dir <- file.path(output_dir, slug)
+  dir.create(species_dir, recursive = TRUE, showWarnings = FALSE)
+
+  write_result <- function(table, filename) {
+    write.csv(table, file.path(species_dir, filename), row.names = FALSE, na = "")
+  }
+
+  plants$Species <- rep(species, nrow(plants))
+  plants$Inoculum <- factor(plants$Inoculum, levels = treatment_order)
+  trait_status <- tibble(
+    Trait = names(trait_labels),
+    Label = unname(trait_labels),
+    Status = ifelse(Trait %in% traits, "Selected",
+                    ifelse(Trait %in% shared, "Not selected", "Absent from one or both workbooks"))
+  )
+
+  # Convert workbook text to numbers; treat blanks and nonfinite values as missing.
+  to_number <- function(x) {
+    value <- suppressWarnings(as.numeric(x))
+    value[!is.finite(value)] <- NA_real_
+    value
+  }
+  values <- as.data.frame(lapply(plants[traits], to_number))
+  has_inoculum <- !is.na(plants$Inoculum)
+
+  # Remove traits too sparse or constant among plants eligible for the figure.
+  usable <- vapply(values, function(x) {
+    length(unique(x[has_inoculum & is.finite(x)])) >= 2L
+  }, logical(1))
+  trait_status$Status[match(names(values)[!usable], trait_status$Trait)] <-
+    "Fewer than two distinct finite values"
+  values <- values[usable]
+  if (ncol(values) < 2L) {
+    write_result(trait_status, "PCA_trait_audit.csv")
+    stop("PCA requires at least two varying shared traits.")
+  }
+
+  missing_traits <- apply(is.na(values), 1, function(row) {
+    paste(names(values)[row], collapse = ", ")
+  })
+  included <- has_inoculum & complete.cases(values)
+  audit <- plants[c("Species", "WorkbookRow", "ID", "Inoculum")] |>
+    mutate(Included = included, MissingInoculum = !has_inoculum,
+           MissingTraits = missing_traits)
+  write_result(audit, "PCA_sample_audit.csv")
+
+  matrix_used <- values[included, , drop = FALSE]
+  if (nrow(matrix_used) < 3L) {
+    write_result(trait_status, "PCA_trait_audit.csv")
+    stop("Need at least three complete plants in this species. ",
+         "Check PCA_sample_audit.csv or select fewer traits with traits_keep.")
+  }
+
+  # A trait may become constant after complete-case filtering.
+  varying <- vapply(matrix_used, function(x) length(unique(x)) >= 2L, logical(1))
+  trait_status$Status[match(names(matrix_used)[!varying], trait_status$Trait)] <-
+    "Constant among complete plants"
+  matrix_used <- matrix_used[varying]
+  trait_status$Status[match(names(matrix_used), trait_status$Trait)] <- "Used"
+  write_result(trait_status, "PCA_trait_audit.csv")
+  if (ncol(matrix_used) < 2L) stop("Fewer than two traits vary among the complete plants.")
+
+  fit <- prcomp(matrix_used, center = TRUE, scale. = TRUE)
+  if (fit$sdev[2] <= sqrt(.Machine$double.eps) * fit$sdev[1]) {
+    stop("Only one meaningful principal component. Check the selected traits for redundancy.")
+  }
+  percent <- 100 * fit$sdev^2 / sum(fit$sdev^2)
+  scores <- bind_cols(audit[included, 1:4], as.data.frame(fit$x))
+  write_result(scores, "PCA_scores.csv")
+  write_result(data.frame(Trait = rownames(fit$rotation),
+                          Label = unname(trait_labels[rownames(fit$rotation)]),
+                          fit$rotation), "PCA_loadings.csv")
+  write_result(data.frame(Component = colnames(fit$x), Percent = percent,
+                          CumulativePercent = cumsum(percent)), "PCA_variance.csv")
+
+  # Draw trait correlations with PC scores using one multiplier for both axes.
+  correlations <- cor(matrix_used, fit$x[, 1:2, drop = FALSE])
+  arrow_multiplier <- 0.8 * min(
+    max(abs(scores$PC1)) / max(abs(correlations[, 1])),
+    max(abs(scores$PC2)) / max(abs(correlations[, 2]))
+  )
+  arrows <- tibble(
+    Trait = rownames(correlations),
+    Label = sub(" \\(.*\\)$", "", unname(trait_labels[Trait])),
+    PC1 = correlations[, 1],
+    PC2 = correlations[, 2],
+    x = arrow_multiplier * PC1,
+    y = arrow_multiplier * PC2
+  )
+  write_result(arrows, "PCA_biplot_vectors.csv")
+
+  base_plot <- ggplot(scores, aes(PC1, PC2)) +
+    geom_hline(yintercept = 0, colour = "grey83", linewidth = 0.35) +
+    geom_vline(xintercept = 0, colour = "grey83", linewidth = 0.35) +
+    geom_point(aes(colour = Inoculum), size = 2.7, alpha = 0.85, show.legend = TRUE) +
+    scale_colour_manual(values = colors, limits = treatment_order,
+                        labels = treatment_labels) +
+    scale_x_continuous(expand = expansion(mult = 0.17)) +
+    scale_y_continuous(expand = expansion(mult = 0.17)) +
+    coord_fixed() +
+    labs(
+      title = italic_taxon(species),
+      x = sprintf("PC1 (%.1f%%)", percent[1]),
+      y = sprintf("PC2 (%.1f%%)", percent[2]),
+      colour = "Inoculum"
+    ) +
+    theme_classic(base_size = 11) +
+    theme(
+      legend.position = "bottom"
+    )
+
+  pca_plot <- base_plot +
+    geom_segment(
+      data = arrows, aes(x = 0, y = 0, xend = x, yend = y),
+      inherit.aes = FALSE, linewidth = 0.4, colour = "grey25",
+      arrow = grid::arrow(length = grid::unit(2, "mm"))
+    ) +
+    ggrepel::geom_text_repel(
+      data = arrows, aes(x, y, label = Label), inherit.aes = FALSE,
+      size = 3, seed = 1, max.overlaps = Inf, min.segment.length = 0,
+      segment.colour = "grey65"
+    )
+
+  # Points are retained for all groups. Ellipses require enough noncollinear scores.
+  ellipse_scores <- scores |>
+    group_by(Inoculum) |>
+    filter(n() >= 4L, qr(cbind(1, PC1, PC2))$rank == 3L) |>
+    ungroup()
+
+  ellipse_plot <- base_plot
+  ellipse_coordinates <- NULL
+  if (nrow(ellipse_scores) > 0L) {
+    ellipse_plot <- ellipse_plot +
+      stat_ellipse(
+        data = ellipse_scores,
+        aes(colour = Inoculum, group = Inoculum),
+        type = "norm", level = 0.95, linewidth = 0.7,
+        show.legend = FALSE
+      )
+    ellipse_coordinates <- ggplot_build(ellipse_plot)$data[[length(ellipse_plot$layers)]]
+  }
+
+  centroids <- scores |>
+    group_by(Inoculum) |>
+    summarise(
+      Plants_N = n(),
+      Mean_PC1 = mean(PC1),
+      Mean_PC2 = mean(PC2),
+      .groups = "drop"
+    ) |>
+    mutate(Is_Control = tolower(trimws(as.character(Inoculum))) ==
+             tolower(trimws(control_label)))
+
+  control <- filter(centroids, Is_Control)
+  if (nrow(control) != 1L) {
+    stop("Expected one control group among retained PCA scores. Check control_label and PCA_sample_audit.csv.")
+  }
+  centroids <- centroids |>
+    mutate(
+      Control_PC1 = control$Mean_PC1,
+      Control_PC2 = control$Mean_PC2,
+      Delta_PC1 = Mean_PC1 - Control_PC1,
+      Delta_PC2 = Mean_PC2 - Control_PC2
+    )
+  write_result(centroids, "PCA_Inoculum_Centroids.csv")
+  shifts <- centroids |>
+    filter(!Is_Control, Delta_PC1 != 0 | Delta_PC2 != 0)
+
+  ellipse_plot <- ellipse_plot +
+    geom_segment(
+      data = shifts,
+      aes(x = Control_PC1, y = Control_PC2,
+          xend = Mean_PC1, yend = Mean_PC2, colour = Inoculum),
+      inherit.aes = FALSE, linewidth = 1.5, show.legend = FALSE,
+      arrow = grid::arrow(length = grid::unit(3.4, "mm"), type = "closed")
+    ) +
+    geom_point(
+      data = filter(centroids, !Is_Control),
+      aes(Mean_PC1, Mean_PC2, fill = Inoculum),
+      inherit.aes = FALSE, shape = 23, size = 5.2, stroke = 1.2,
+      colour = "black", show.legend = FALSE
+    ) +
+    scale_fill_manual(values = colors, guide = "none") +
+    geom_point(
+      data = control, aes(Mean_PC1, Mean_PC2),
+      inherit.aes = FALSE, shape = 23, size = 5.2, stroke = 1.2,
+      colour = "black", fill = "white", show.legend = FALSE
+    )
+
+  # Train both panels on the same range, including the full ellipse outlines.
+  x_range <- range(c(0, scores$PC1, arrows$x, ellipse_coordinates$x), finite = TRUE)
+  y_range <- range(c(0, scores$PC2, arrows$y, ellipse_coordinates$y), finite = TRUE)
+  # Match the physical panel shape across species while preserving 1:1 score units.
+  half_span <- max(diff(x_range), diff(y_range)) / 2
+  offsets <- c(-half_span, half_span)
+  x_range <- mean(x_range) + offsets
+  y_range <- mean(y_range) + offsets
+  pca_plot <- pca_plot + expand_limits(x = x_range, y = y_range)
+  ellipse_plot <- ellipse_plot + expand_limits(x = x_range, y = y_range)
+
+  save_biplot(pca_plot, file.path(species_dir, "PCA_biplot"), width = 7)
+  message(species, ": included ", sum(included), " of ", nrow(plants), " plants.")
+  list(fit = fit, plot = pca_plot, ellipse_plot = ellipse_plot)
+}
+
+pca_results <- setNames(lapply(names(species_data), function(species) {
+  tryCatch(
+    fit_species_pca(species_data[[species]], species),
+    error = function(error) {
+      warning(species, ": ", conditionMessage(error), call. = FALSE)
+      NULL
+    }
+  )
+}), names(species_data))
+
+if (any(vapply(pca_results, is.null, logical(1)))) {
+  stop("The paired figure requires both fits. See warnings and available audits in ",
+       normalizePath(output_dir), call. = FALSE)
+}
+
+paired_pca <- (
+  patchwork::wrap_plots(lapply(pca_results, "[[", "plot"), nrow = 1, guides = "collect") +
+    patchwork::plot_annotation(
+      caption = paste(
+        "PCAs fitted separately by species. Arrows show within-species trait correlations",
+        "with PC1 and PC2, scaled for display."
+      )
+    )
+) & theme(legend.position = "bottom")
+
+save_biplot(paired_pca, file.path(output_dir, "Paired_Independent_PCA"), width = 12)
+four_panel_pca <- (
+  patchwork::wrap_plots(
+    pca_results[[1]]$plot, pca_results[[2]]$plot,
+    pca_results[[1]]$ellipse_plot, pca_results[[2]]$ellipse_plot,
+    ncol = 2, byrow = TRUE, guides = "collect"
+  ) +
+    patchwork::plot_annotation(tag_levels = "A", caption = paste(
+      "PCAs fitted separately by species. Top: trait correlations scaled for display.",
+      "Bottom: arrows run from the control centroid (white diamond) to inoculum centroids.",
+      "Ellipses show 95% normal score regions where sample size permits.", sep = "\n"
+    ))
+) & theme(legend.position = "bottom")
+
+save_biplot(four_panel_pca, file.path(output_dir, "Four_Panel_PCA_Control_Centroids"),
+            width = 12, height = 11)
+message("PCA plots and tables saved in ", normalizePath(output_dir))
+if (interactive()) print(four_panel_pca)
