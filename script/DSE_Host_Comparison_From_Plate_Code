@@ -1,0 +1,242 @@
+# install.packages(c("readxl", "dplyr", "tidyr", "vegan"))
+library(dplyr)
+library(tidyr)
+
+isolation_file <- "ForDSEMatrix.xlsx"
+output_dir <- "DSE_Host_Comparison_Checked"
+# Use the actual sampled tree numbers, including trees with no recoveries.
+sampled_trees <- list(cottonwood = as.character(1:5), tamarisk = as.character(1:5))
+# Complete design: four directions, two plates per direction, four segments per plate.
+segments_per_tree <- 4L * 2L * 4L
+# Enter confirmed departures from the complete design here.
+cultured_overrides <- tibble(host = character(), tree_number = character(),
+                             Cultured_Override = integer())
+set.seed(123)
+
+clean <- function(x) trimws(as.character(x))
+raw <- readxl::read_excel(isolation_file, col_types = "text")
+required <- c("Plate Code", "Tree Type", "Tree Number", "Direction", "Plate",
+              "Root Segment", "DSE Species")
+missing <- setdiff(required, names(raw))
+if (length(missing)) stop("Missing workbook columns: ", paste(missing, collapse = ", "))
+
+isolates <- raw |>
+  transmute(
+    isolate_id = clean(`Plate Code`),
+    host_label = tolower(clean(`Tree Type`)),
+    tree_number = clean(`Tree Number`),
+    direction = toupper(clean(Direction)),
+    plate = toupper(clean(Plate)),
+    segment = toupper(clean(`Root Segment`)),
+    taxon = na_if(clean(`DSE Species`), "")
+  ) |>
+  filter(if_any(everything(), ~ !is.na(.x) & .x != "")) |>
+  mutate(
+    direction = recode(direction, NORTH = "N", EAST = "E", SOUTH = "S", WEST = "W"),
+    plate = sub("^(PLATE[[:space:]]*)?([12])([[:space:]]*/[[:space:]]*2)?$", "\\2", plate),
+    host = case_when(
+      host_label %in% c("cottonwood", "populus fremontii", "p. fremontii") ~ "cottonwood",
+      host_label == "tamarisk" | grepl("^tamarix([ .]|$)", host_label) ~ "tamarisk"
+    )
+  ) |>
+  select(-host_label) |>
+  distinct()
+
+key_columns <- c("isolate_id", "host", "tree_number", "direction", "plate", "segment")
+if (!nrow(isolates) || any(vapply(isolates[key_columns], function(x) {
+  any(is.na(x) | x == "")
+}, logical(1)))) {
+  stop("Check the host names and isolate/segment identifiers for missing values.")
+}
+if (anyDuplicated(isolates$isolate_id)) {
+  stop("A Plate Code has conflicting records. Check the workbook before counting isolates.")
+}
+roster <- bind_rows(lapply(names(sampled_trees), function(host) {
+  tibble(host = host, tree_number = sampled_trees[[host]])
+}))
+if (anyDuplicated(roster) || nrow(anti_join(isolates, roster, by = c("host", "tree_number")))) {
+  stop("Check sampled_trees against the actual sampled tree numbers.")
+}
+
+# Every workbook isolate is a DSE recovery. Multiple isolates can share a segment.
+segment_keys <- isolates |>
+  distinct(host, tree_number, direction, plate, segment)
+
+check_design <- function(data, fields, maximum, unit) {
+  counts <- data |>
+    count(across(all_of(fields)), name = "Observed") |>
+    filter(Observed > maximum)
+  if (nrow(counts)) {
+    examples <- apply(head(counts, 5L), 1, paste, collapse = " / ")
+    stop("More than ", maximum, " distinct ", unit,
+         " in the following sets (last value is the count): ",
+         paste(examples, collapse = "; "), call. = FALSE)
+  }
+}
+
+check_design(distinct(segment_keys, host, tree_number, direction),
+             c("host", "tree_number"), 4L, "directions per tree")
+check_design(distinct(segment_keys, host, tree_number, direction, plate),
+             c("host", "tree_number", "direction"), 2L, "plates per direction")
+check_design(segment_keys, c("host", "tree_number", "direction", "plate"),
+             4L, "segments per plate")
+
+positive_segments <- segment_keys |> count(host, tree_number, name = "DSE_Positive_Segments")
+
+# Export the records behind each positive segment before checking the denominator.
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+segment_audit <- isolates |>
+  group_by(host, tree_number, direction, plate, segment) |>
+  summarise(Isolate_N = n(), Plate_Codes = paste(isolate_id, collapse = " | "),
+            .groups = "drop") |>
+  arrange(host, tree_number, direction, plate, segment)
+write.csv(segment_audit, file.path(output_dir, "DSE_Positive_Segment_Audit.csv"),
+          row.names = FALSE, na = "")
+direction_audit <- segment_keys |>
+  count(host, tree_number, direction, name = "DSE_Positive_Segments")
+write.csv(direction_audit, file.path(output_dir, "DSE_Positive_Segments_By_Direction.csv"),
+          row.names = FALSE, na = "")
+
+if (anyDuplicated(cultured_overrides[c("host", "tree_number")]) ||
+    any(!is.finite(cultured_overrides$Cultured_Override) |
+          cultured_overrides$Cultured_Override <= 0 |
+          cultured_overrides$Cultured_Override %% 1 != 0) ||
+    nrow(anti_join(cultured_overrides, roster, by = c("host", "tree_number")))) {
+  stop("Check cultured_overrides for duplicate trees, invalid counts, or unknown IDs.")
+}
+roster <- roster |>
+  left_join(cultured_overrides, by = c("host", "tree_number")) |>
+  mutate(Segments_Cultured = coalesce(Cultured_Override, segments_per_tree)) |>
+  select(-Cultured_Override)
+
+impossible <- positive_segments |>
+  left_join(roster, by = c("host", "tree_number")) |>
+  filter(DSE_Positive_Segments > Segments_Cultured)
+if (nrow(impossible)) {
+  mismatch <- paste(impossible$host, impossible$tree_number,
+                    paste0(impossible$DSE_Positive_Segments, "/", impossible$Segments_Cultured))
+  stop("DSE-positive count exceeds cultured segments: ", paste(mismatch, collapse = "; "),
+       ". Check DSE_Positive_Segment_Audit.csv and the actual cultured counts.", call. = FALSE)
+}
+
+
+isolate_counts <- isolates |>
+  filter(!is.na(taxon)) |>
+  count(host, tree_number, taxon, name = "n_isolates")
+if (!nrow(isolate_counts)) stop("No identified DSE taxa for Shannon or community composition.")
+dse_wide <- isolate_counts |>
+  pivot_wider(id_cols = c(host, tree_number), names_from = taxon,
+              values_from = n_isolates, values_fill = 0)
+identified_community <- dse_wide |> select(-host, -tree_number) |> as.matrix()
+identified_metrics <- dse_wide |>
+  select(host, tree_number) |>
+  mutate(Identified_Isolates = rowSums(identified_community),
+         Shannon = vegan::diversity(identified_community))
+
+tree_metrics <- roster |>
+  left_join(positive_segments, by = c("host", "tree_number")) |>
+  left_join(count(isolates, host, tree_number, name = "DSE_Isolates"),
+            by = c("host", "tree_number")) |>
+  left_join(identified_metrics, by = c("host", "tree_number")) |>
+  mutate(
+    DSE_Positive_Segments = coalesce(DSE_Positive_Segments, 0L),
+    DSE_Isolates = coalesce(DSE_Isolates, 0L),
+    Identified_Isolates = coalesce(Identified_Isolates, 0L),
+    Isolation_Percent = 100 * DSE_Positive_Segments / Segments_Cultured
+  )
+
+# Retain all sampled trees in the exported matrix, including zero rows.
+dse_wide <- roster |>
+  select(host, tree_number) |>
+  left_join(dse_wide, by = c("host", "tree_number")) |>
+  mutate(across(-c(host, tree_number), ~ coalesce(.x, 0L)))
+
+save_csv <- function(x, filename) {
+  write.csv(x, file.path(output_dir, filename), row.names = FALSE, na = "")
+}
+
+welch_by_host <- function(data, metric) {
+  cottonwood <- data[[metric]][data$host == "cottonwood"]
+  tamarisk <- data[[metric]][data$host == "tamarisk"]
+  cottonwood <- cottonwood[is.finite(cottonwood)]
+  tamarisk <- tamarisk[is.finite(tamarisk)]
+  result <- tibble(
+    Metric = metric, Cottonwood_N = length(cottonwood), Tamarisk_N = length(tamarisk),
+    Cottonwood_Mean = if (length(cottonwood)) mean(cottonwood) else NA_real_,
+    Tamarisk_Mean = if (length(tamarisk)) mean(tamarisk) else NA_real_,
+    Difference = Cottonwood_Mean - Tamarisk_Mean,
+    CI95_Lower = NA_real_, CI95_Upper = NA_real_,
+    t = NA_real_, df = NA_real_, P_Value = NA_real_,
+    Status = "Fewer than two trees per host"
+  )
+  if (min(length(cottonwood), length(tamarisk)) < 2L) return(result)
+  test <- tryCatch(t.test(cottonwood, tamarisk), error = identity)
+  if (inherits(test, "error")) {
+    result$Status <- conditionMessage(test)
+    return(result)
+  }
+  result$CI95_Lower <- test$conf.int[1]
+  result$CI95_Upper <- test$conf.int[2]
+  result$t <- unname(test$statistic)
+  result$df <- unname(test$parameter)
+  result$P_Value <- test$p.value
+  result$Status <- "Tested"
+  result
+}
+
+isolation_test <- welch_by_host(tree_metrics, "Isolation_Percent")
+tests <- bind_rows(isolation_test, welch_by_host(tree_metrics, "Shannon"))
+
+cottonwood_trees <- filter(tree_metrics, host == "cottonwood")
+tamarisk_trees <- filter(tree_metrics, host == "tamarisk")
+isolation_comparison <- isolation_test |>
+  transmute(
+    Cottonwood_Trees = Cottonwood_N,
+    Cottonwood_Positive = sum(cottonwood_trees$DSE_Positive_Segments),
+    Cottonwood_Cultured = sum(cottonwood_trees$Segments_Cultured),
+    Cottonwood_Isolation_Percent = Cottonwood_Mean,
+    Cottonwood_Tree_SD_Percentage_Points = sd(cottonwood_trees$Isolation_Percent),
+    Tamarisk_Trees = Tamarisk_N,
+    Tamarisk_Positive = sum(tamarisk_trees$DSE_Positive_Segments),
+    Tamarisk_Cultured = sum(tamarisk_trees$Segments_Cultured),
+    Tamarisk_Isolation_Percent = Tamarisk_Mean,
+    Tamarisk_Tree_SD_Percentage_Points = sd(tamarisk_trees$Isolation_Percent),
+    Difference_Percentage_Points = Difference,
+    CI95_Lower_Percentage_Points = CI95_Lower,
+    CI95_Upper_Percentage_Points = CI95_Upper,
+    Welch_t = t, Welch_df = df, P_Value, Status
+  )
+
+save_csv(isolation_comparison, "DSE_Isolation_Comparison.csv")
+
+save_csv(dse_wide, "DSE_Community_Matrix.csv")
+save_csv(tree_metrics, "DSE_Per_Tree_Metrics.csv")
+save_csv(tests, "DSE_Welch_Tests.csv")
+print(tests)
+
+# Compare relative isolate composition among trees with identified DSE.
+with_taxa <- tree_metrics$Identified_Isolates > 0L
+metadata <- data.frame(
+  host = factor(dse_wide$host[with_taxa], levels = names(sampled_trees))
+)
+community <- dse_wide |>
+  filter(with_taxa) |>
+  select(-host, -tree_number) |>
+  as.matrix()
+if (all(table(metadata$host) >= 2L)) {
+  relative_counts <- vegan::decostand(community, method = "total")
+  distances <- vegan::vegdist(relative_counts, method = "bray")
+  if (any(distances > 0)) {
+    permanova <- vegan::adonis2(distances ~ host, data = metadata, permutations = 9999)
+    dispersion <- vegan::betadisper(distances, metadata$host, bias.adjust = TRUE)
+    dispersion_test <- vegan::permutest(dispersion, permutations = 9999)
+    write.csv(as.data.frame(permanova), file.path(output_dir, "DSE_PERMANOVA.csv"))
+    write.csv(as.data.frame(dispersion_test$tab), file.path(output_dir, "DSE_Dispersion_Test.csv"))
+    print(permanova)
+    print(dispersion_test)
+  } else {
+    message("Community composition tests skipped because all relative profiles are identical.")
+  }
+} else {
+  message("Community composition tests need at least two trees with DSE per host.")
+}
