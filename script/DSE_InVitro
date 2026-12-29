@@ -1,0 +1,162 @@
+library(dplyr)
+library(ggplot2)
+
+# Select your Excel workbook when prompted.
+raw <- read.csv("ZenaTempDataLong_10.21.25.csv")
+
+# Use 6 if the Day 6 measurement was taken before or at transfer.
+# If Day 6 was the first post-transfer measurement, use 5 for the slope split
+# and put the vertical line at the actual transfer time.
+last_heat_day <- 6
+transfer_day <- 6
+
+number <- function(x) suppressWarnings(as.numeric(as.character(x)))
+
+dat <- raw |>
+  transmute(
+    Isolate = trimws(as.character(Isolate)),
+    Treatment = trimws(as.character(Temp)),
+    Rep = trimws(as.character(Rep)),
+    Day = number(Day),
+    Radius = coalesce(number(RAv), (number(R1) + number(R2)) / 2)
+  )
+
+if (any(is.na(dat$Isolate) | dat$Isolate == "" |
+        is.na(dat$Treatment) | dat$Treatment == "" |
+        is.na(dat$Rep) | dat$Rep == "" | !is.finite(dat$Day))) {
+  stop("Check for missing Isolate, Temp, Rep, or Day values.")
+}
+if (anyDuplicated(dat[c("Isolate", "Treatment", "Rep", "Day")])) {
+  stop("More than one row per isolate, treatment, replicate, and day.")
+}
+
+dat <- dat |>
+  filter(is.finite(Radius)) |>
+  mutate(Phase = if_else(Day <= last_heat_day, "Heat period", "Recovery"))
+
+# Check these labels against the workbook before running the comparisons.
+sort(unique(dat$Treatment))
+control_label <- "22"
+heat_label <- "40"
+
+if (!setequal(unique(dat$Treatment), c(control_label, heat_label))) {
+  stop("Set control_label and heat_label to the exact Temp values in your sheet.")
+}
+
+treatment_labels <- setNames(
+  c("22 \u00B0C throughout", "40 \u00B0C, then 22 \u00B0C"),
+  c(control_label, heat_label)
+)
+
+# Mean radius and standard error across replicate plates.
+daily <- dat |>
+  group_by(Isolate, Treatment, Day) |>
+  summarise(
+    Mean_Radius = mean(Radius),
+    SE = sd(Radius) / sqrt(n()),
+    .groups = "drop"
+  )
+
+growth_plot <- ggplot(
+  daily,
+  aes(Day, Mean_Radius, colour = Isolate,
+      group = interaction(Isolate, Treatment))
+) +
+  geom_vline(xintercept = transfer_day, linetype = "dashed", colour = "grey40") +
+  geom_errorbar(aes(ymin = Mean_Radius - SE, ymax = Mean_Radius + SE),
+                width = 0.15, alpha = 0.55, na.rm = TRUE) +
+  geom_line(linewidth = 0.8) +
+  geom_point(aes(shape = Treatment), size = 2.8) +
+  scale_shape_manual(
+    values = setNames(c(16, 17), c(control_label, heat_label)),
+    breaks = c(control_label, heat_label),
+    labels = treatment_labels
+  ) +
+  scale_x_continuous(breaks = sort(unique(dat$Day))) +
+  scale_colour_manual(
+    values = c("333" = "#332288", "334" = "#44AA99", "336" = "#CC6677"),
+    breaks = c("333", "334", "336"),
+    labels = expression(
+      italic("Diaporthe sp. 2"),
+      italic("Pleosporales sp. 1"),
+      italic("Phialophora sp. 1")
+    )
+  ) +
+  labs(x = "Time (days)", y = "Radius (cm)",
+       shape = "Temperature", colour = "Isolate") +
+  theme_classic(base_size = 12)
+
+
+print(growth_plot)
+
+growth_plot_shaded <- growth_plot
+
+growth_plot_shaded$layers <- c(
+  list(
+    annotate(
+      "rect",
+      xmin = 1, xmax = transfer_day,
+      ymin = -Inf, ymax = Inf,
+      fill = "#CC6677", alpha = 0.16
+    ),
+    annotate(
+      "rect",
+      xmin = transfer_day, xmax = 12,
+      ymin = -Inf, ymax = Inf,
+      fill = "#44AA99", alpha = 0.16
+    )
+  ),
+  growth_plot$layers
+)
+
+
+
+growth_plot_shaded <- growth_plot_shaded +
+  labs(caption = paste(
+    "Shading marks heat exposure (red) and recovery (green) for the",
+    "heat-treated plates. Control plates stayed at 22 \u00B0C throughout."
+  ))
+
+
+print(growth_plot_shaded)
+
+# Repeated measurements are used to estimate a slope for each plate.
+# A slope requires at least two distinct measurement days in that phase.
+plate_rates <- dat |>
+  group_by(Isolate, Treatment, Rep, Phase) |>
+  filter(n_distinct(Day) >= 2) |>
+  summarise(
+    Days_Measured = n_distinct(Day),
+    Growth_cm_per_day = unname(coef(lm(Radius ~ Day))[["Day"]]),
+    .groups = "drop"
+  )
+
+# Compare plate-level slopes within each isolate and phase.
+rate_tests <- plate_rates |>
+  group_by(Isolate, Phase) |>
+  group_modify(\(data, key) {
+    heat <- data$Growth_cm_per_day[data$Treatment == heat_label]
+    control <- data$Growth_cm_per_day[data$Treatment == control_label]
+    
+    test <- if (length(heat) >= 2 && length(control) >= 2) {
+      tryCatch(t.test(heat, control), error = function(e) NULL)
+    }
+    
+    tibble::tibble(
+      N_Heat = length(heat),
+      N_Control = length(control),
+      Mean_Heat = if (length(heat)) mean(heat) else NA_real_,
+      Mean_Control = if (length(control)) mean(control) else NA_real_,
+      Difference_cm_per_day = Mean_Heat - Mean_Control,
+      CI95_Lower = if (is.null(test)) NA_real_ else test$conf.int[1],
+      CI95_Upper = if (is.null(test)) NA_real_ else test$conf.int[2],
+      P_Value = if (is.null(test)) NA_real_ else test$p.value
+    )
+  }) |>
+  ungroup() |>
+  mutate(P_BH = p.adjust(P_Value, method = "BH"))
+
+write.csv(plate_rates, "Fungal_Growth_Rates_Per_Plate.csv", row.names = FALSE)
+write.csv(rate_tests, "Fungal_Growth_Rate_Comparisons.csv", row.names = FALSE)
+ggsave("Fungal_Radius_Over_Time.png", growth_plot,
+       width = 8, height = 5, units = "in", dpi = 600, bg = "white")
